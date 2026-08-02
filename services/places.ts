@@ -4,7 +4,19 @@
  * Uses Google Places API (New) for autocomplete and Maps Geocoding API
  */
 
-const API_KEY = 'AIzaSyDyggAptgeeSXvpMkRFCQrJxQ1s1q0-4Go';
+// Memory cache for storing prediction coordinates mapped to placeId
+const predictionCache = new Map<string, { latitude: number; longitude: number; address: string }>();
+
+// Helper to keep cache size bounded (e.g. max 500 entries)
+function addToCache(placeId: string, data: { latitude: number; longitude: number; address: string }) {
+  if (predictionCache.size >= 500) {
+    const firstKey = predictionCache.keys().next().value;
+    if (firstKey !== undefined) {
+      predictionCache.delete(firstKey);
+    }
+  }
+  predictionCache.set(placeId, data);
+}
 
 export interface PlacePrediction {
   placeId: string;
@@ -31,7 +43,7 @@ export interface LocationResult {
 let lastError: string | null = null;
 export function getLastError(): string | null { return lastError; }
 
-/** Autocomplete place predictions using Google Places API (New) */
+/** Autocomplete place predictions using Komoot Photon API */
 export async function getPlacePredictions(params: {
   query: string;
   currentLat?: number;
@@ -41,43 +53,58 @@ export async function getPlacePredictions(params: {
   lastError = null;
 
   try {
-    const url = 'https://places.googleapis.com/v1/places:autocomplete';
-    const body: Record<string, any> = {
-      input: params.query,
-      includedRegionCodes: ['IN'],
-    };
-
-    if (params.currentLat != null && params.currentLng != null) {
-      body.locationBias = {
-        circle: {
-          center: { latitude: params.currentLat, longitude: params.currentLng },
-          radius: 50000.0,
-        },
-      };
+    let url = `https://photon.komoot.io/api/?q=${encodeURIComponent(params.query)}&limit=15&lang=en`;
+    
+    if (
+      params.currentLat != null && 
+      params.currentLng != null && 
+      !isNaN(params.currentLat) && 
+      !isNaN(params.currentLng)
+    ) {
+      url += `&lat=${params.currentLat}&lon=${params.currentLng}`;
     }
 
-    const response = await fetch(url, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'X-Goog-Api-Key': API_KEY,
-      },
-      body: JSON.stringify(body),
-    });
+    const response = await fetch(url);
 
     if (response.ok) {
       const data = await response.json();
-      if (data.suggestions) {
-        return data.suggestions.map((item: any) => {
-          const prediction = item.placePrediction;
-          const structuredFormat = prediction?.structuredFormat ?? {};
-          const textObj = prediction?.text ?? {};
+      if (data.features) {
+        return data.features.map((item: any) => {
+          const props = item.properties || {};
+          const coords = item.geometry?.coordinates ?? [];
+          const lon = coords[0];
+          const lat = coords[1];
+
+          // Build primary / secondary text
+          const mainText = props.name || '';
+          
+          const secParts: string[] = [];
+          if (props.street) secParts.push(props.street);
+          if (props.city || props.town || props.village) secParts.push(props.city || props.town || props.village);
+          if (props.state) secParts.push(props.state);
+          if (props.country) secParts.push(props.country);
+          
+          const secondaryText = secParts.join(', ');
+          const fullDescription = mainText + (secondaryText ? `, ${secondaryText}` : '');
+          
+          // Use osm_id or generate a fallback placeId of "lat,lon"
+          const placeId = props.osm_id ? String(props.osm_id) : `${lat},${lon}`;
+
+          if (lat != null && lon != null && !isNaN(lat) && !isNaN(lon)) {
+            addToCache(placeId, {
+              latitude: Number(lat),
+              longitude: Number(lon),
+              address: fullDescription,
+            });
+          }
 
           return {
-            placeId: prediction?.placeId ?? prediction?.place ?? '',
-            mainText: structuredFormat?.mainText?.text ?? '',
-            secondaryText: structuredFormat?.secondaryText?.text ?? '',
-            fullDescription: textObj?.text ?? '',
+            placeId,
+            mainText,
+            secondaryText,
+            fullDescription,
+            latitude: lat != null && !isNaN(lat) ? Number(lat) : undefined,
+            longitude: lon != null && !isNaN(lon) ? Number(lon) : undefined,
           };
         });
       }
@@ -91,28 +118,34 @@ export async function getPlacePredictions(params: {
   }
 }
 
-/** Get place details (coordinates) by placeId */
+/** Get place details (coordinates) by placeId using memory cache or coordinate fallback */
 export async function getPlaceDetails(placeId: string): Promise<PlaceDetails | null> {
   if (!placeId) return null;
 
   try {
-    const url = `https://places.googleapis.com/v1/places/${placeId}`;
-    const response = await fetch(url, {
-      headers: {
-        'X-Goog-Api-Key': API_KEY,
-        'X-Goog-FieldMask': 'id,displayName,location,formattedAddress',
-      },
-    });
-
-    if (response.ok) {
-      const data = await response.json();
-      const location = data.location ?? {};
+    const cached = predictionCache.get(placeId);
+    if (cached) {
       return {
-        placeId: data.id ?? placeId,
-        address: data.formattedAddress ?? data.displayName?.text ?? '',
-        latitude: Number(location.latitude ?? 0),
-        longitude: Number(location.longitude ?? 0),
+        placeId,
+        address: cached.address,
+        latitude: cached.latitude,
+        longitude: cached.longitude,
       };
+    }
+
+    // Fallback: If placeId is formatted as "lat,lng" or "lat,lon"
+    if (placeId.includes(',')) {
+      const parts = placeId.split(',');
+      const lat = Number(parts[0]);
+      const lng = Number(parts[1]);
+      if (!isNaN(lat) && !isNaN(lng)) {
+        return {
+          placeId,
+          address: 'Selected Location',
+          latitude: lat,
+          longitude: lng,
+        };
+      }
     }
     return null;
   } catch {
@@ -120,16 +153,20 @@ export async function getPlaceDetails(placeId: string): Promise<PlaceDetails | n
   }
 }
 
-/** Reverse geocode: coordinates → address */
+/** Reverse geocode: coordinates → address using Nominatim API */
 export async function getAddressFromCoordinates(lat: number, lng: number): Promise<string | null> {
   try {
-    const url = `https://maps.googleapis.com/maps/api/geocode/json?latlng=${lat},${lng}&key=${API_KEY}`;
-    const response = await fetch(url);
+    const url = `https://nominatim.openstreetmap.org/reverse?lat=${lat}&lon=${lng}&format=json&accept-language=en`;
+    const response = await fetch(url, {
+      headers: {
+        'User-Agent': 'ARA-Rider-App/1.0.0 (contact@ara.com)',
+      },
+    });
 
     if (response.ok) {
       const data = await response.json();
-      if (data.status === 'OK' && data.results?.length > 0) {
-        return formatShortAddress(data.results[0].formatted_address);
+      if (data.display_name) {
+        return formatShortAddress(data.display_name);
       }
     }
     return null;

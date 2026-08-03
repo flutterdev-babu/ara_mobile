@@ -1,7 +1,7 @@
 {
   "expo": {
     "name": "ARA Rider",
-    "slug": "ara-app",
+    "slug": "ara",
     "version": "1.0.0",
     "orientation": "portrait",
     "icon": "./assets/images/ara_logo.jpg",
@@ -36,6 +36,13 @@
     },
     "plugins": [
       "expo-router"
-    ]
+    ],
+    "extra": {
+      "router": {},
+      "eas": {
+        "projectId": "66783962-efe5-40e7-86c1-42dc4b54e54f"
+      }
+    },
+    "owner": "ara-apps-team"
   }
 }
